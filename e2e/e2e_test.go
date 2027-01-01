@@ -651,3 +651,21 @@ func TestPushNotify(t *testing.T) {
 		t.Fatal("the webhook was never called")
 	}
 }
+
+func TestDaemonAlreadyRunning(t *testing.T) {
+	d := startDaemon(t)
+	out := d.cliFails(t, "daemon", "--a2a-listen", d.a2a)
+	for _, want := range []string{"already running", d.admin, "toli daemon status", "toli daemon restart"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("second daemon should mention %q, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestDaemonListenerFailure(t *testing.T) {
+	d := startDaemon(t)
+	out := d.cliFails(t, "daemon", "--admin-listen", freeAddr(t), "--mcp-listen", freeAddr(t), "--a2a-listen", d.a2a)
+	if !strings.Contains(out, "listen on "+d.a2a) || strings.Contains(out, "toli daemon starting") {
+		t.Fatalf("expected a bind error before startup, got:\n%s", out)
+	}
+}
