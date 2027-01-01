@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"net"
@@ -64,6 +66,9 @@ func runDaemon(args []string) error {
 		os.Setenv("PATH", *f.path)
 	}
 	mcpListen, adminListen, a2aListen, publicURL := f.mcpListen, f.adminListen, f.a2aListen, f.publicURL
+	if daemonRunning(*adminListen) {
+		return fmt.Errorf("a toli daemon is already running (%s); use `toli daemon status` to check it or `toli daemon restart` to restart it", *adminListen)
+	}
 	if *publicURL == "" && *a2aListen != "" {
 		*publicURL = "http://" + *a2aListen
 	}
@@ -128,6 +133,17 @@ func runDaemon(args []string) error {
 		serving = append(serving, "peers (A2A), public URL "+*publicURL)
 	}
 
+	// Bind every port before starting peer checks or serving requests.
+	listeners := make([]net.Listener, len(servers))
+	for i, srv := range servers {
+		ln, err := net.Listen("tcp", srv.Addr)
+		if err != nil {
+			return fmt.Errorf("listen on %s: %w", srv.Addr, err)
+		}
+		defer ln.Close()
+		listeners[i] = ln
+	}
+
 	agents, err := b.ListAgents(context.Background())
 	if err != nil {
 		return err
@@ -139,7 +155,7 @@ func runDaemon(args []string) error {
 
 	g, ctx := errgroup.WithContext(ctx)
 	for i, srv := range servers {
-		g.Go(func() error { return serve(srv, serving[i]) })
+		g.Go(func() error { return serve(srv, listeners[i], serving[i]) })
 	}
 	g.Go(func() error {
 		return b.Run(ctx)
@@ -163,12 +179,27 @@ func runDaemon(args []string) error {
 	return nil
 }
 
-// serve serves srv, saying what for once it's listening.
-func serve(srv *http.Server, what string) error {
-	ln, err := net.Listen("tcp", srv.Addr)
-	if err != nil {
-		return fmt.Errorf("listen on %s: %w", srv.Addr, err)
+// daemonRunning recognizes the admin API's response without sending a
+// token to what might be an unrelated process on the same port.
+func daemonRunning(addr string) bool {
+	client := http.Client{
+		Timeout:       time.Second,
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	resp, err := client.Get("http://" + addr + "/v1/agents")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		return false
+	}
+	var reply struct{ Error string }
+	return json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&reply) == nil && reply.Error == "invalid admin token"
+}
+
+func serve(srv *http.Server, ln net.Listener, what string) error {
 	slog.Info("listening", "for", what, "addr", ln.Addr().String())
 	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 		return err
